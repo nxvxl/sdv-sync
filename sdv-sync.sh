@@ -22,13 +22,17 @@ usage() {
   cat <<EOF
 sdv-sync — sync Stardew Valley saves Android <-> PC over adb
 
-Usage: $0 [sync|pull|push|backup|help]
+Usage: $0 [sync|pull|push|backup|help] [--farm NAME]
 
   sync     compare mtimes, pull newer from Android, push newer from PC
   pull     force-pull all Android saves to PC (backup PC first)
   push     force-push all PC saves to Android (backup Android first)
   backup   back up every save on both sides
   help     this help
+
+Options:
+  -f, --farm NAME   only act on save slots whose name matches NAME (regex)
+                    e.g. --farm 'MyFarm' or --farm 'MyFarm_[0-9]+'
 
 Config (env vars):
   PC_SAVES       PC save dir   (default ~/.config/StardewValley/Saves)
@@ -90,6 +94,15 @@ pc_slots() {
 }
 an_slots() {
   adb shell ls "$ANDROID_SAVES" 2>/dev/null | tr -d '\r' | grep -E '.*_[0-9]+$' || true
+}
+
+# filter a slot list to those matching the --farm regex; passthrough if none set.
+filter_slots() {
+  if [ -n "$farm" ]; then
+    grep -E "$farm" || true
+  else
+    cat
+  fi
 }
 
 backup_pc_slot() {
@@ -179,8 +192,11 @@ sync() {
   mkdir -p "$PC_SAVES"
   local stamp touched=0 slot pm am
   stamp=$(date +%Y%m%d-%H%M%S)
-  mapfile -t slots < <({ pc_slots; an_slots; } | sort -u)
-  [ "${#slots[@]}" -eq 0 ] && die "no save slots found on either side"
+  mapfile -t slots < <({ pc_slots; an_slots; } | sort -u | filter_slots)
+  if [ "${#slots[@]}" -eq 0 ]; then
+    [ -n "$farm" ] && die "no save slots matching '$farm' on either side" \
+                 || die "no save slots found on either side"
+  fi
 
   for slot in "${slots[@]}"; do
     pm=$(pc_mtime "$PC_SAVES/$slot/$slot")
@@ -214,7 +230,7 @@ sync() {
 pull_all() {
   require_adb; mkdir -p "$PC_SAVES"
   local stamp=$(date +%Y%m%d-%H%M%S) slot
-  mapfile -t slots < <(an_slots)
+  mapfile -t slots < <(an_slots | filter_slots)
   for slot in "${slots[@]}"; do
     backup_pc_slot "$slot" "$stamp" || true
     pull_slot "$slot"
@@ -225,7 +241,7 @@ pull_all() {
 push_all() {
   require_adb
   local stamp=$(date +%Y%m%d-%H%M%S) slot
-  mapfile -t slots < <(pc_slots)
+  mapfile -t slots < <(pc_slots | filter_slots)
   for slot in "${slots[@]}"; do
     backup_android_slot "$slot" "$stamp" || true
     push_slot "$slot"
@@ -236,22 +252,37 @@ push_all() {
 backup_all() {
   require_adb
   local stamp=$(date +%Y%m%d-%H%M%S) slot
-  mapfile -t slots < <(pc_slots)
+  mapfile -t slots < <(pc_slots | filter_slots)
   for slot in "${slots[@]}"; do
     backup_pc_slot "$slot" "$stamp"
   done
-  mapfile -t slots < <(an_slots)
+  mapfile -t slots < <(an_slots | filter_slots)
   for slot in "${slots[@]}"; do
     backup_android_slot "$slot" "$stamp"
   done
   info "done — backups in $BACKUP_DIR/$stamp"
 }
 
-case "${1:-sync}" in
+cmd="${1:-sync}"
+shift 2>/dev/null || true
+case "$cmd" in
+  help|-h|--help) usage; exit 0 ;;
+esac
+farm=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -f|--farm) [ $# -ge 2 ] || die "'$1' requires a farm name"; farm="$2"; shift 2 ;;
+    --farm=*)  farm="${1#*=}"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option '$1' — see usage" ;;
+  esac
+done
+
+case "$cmd" in
   sync)         sync ;;
   pull)         pull_all ;;
   push)         push_all ;;
   backup)       backup_all ;;
-  help|-h|--help) usage ;;
-  *) die "unknown command '$1' — use: sync | pull | push | backup | help" ;;
+  help)         usage ;;
+  *) die "unknown command '$cmd' — use: sync | pull | push | backup | help" ;;
 esac
